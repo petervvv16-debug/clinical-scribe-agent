@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.pyc
+.env
+clinic.db
+.idea/
+.DS_Store
+*.app
+dist/
+build/
