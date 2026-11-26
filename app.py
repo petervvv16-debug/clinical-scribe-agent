@@ -18,6 +18,42 @@ st.set_page_config(
     layout="wide"
 )
 
+st.markdown("""
+<style>
+/* 柔和医疗健康主题渐变背景 + 浅层光晕 */
+.stApp {
+    background:
+        radial-gradient(circle at 12% 10%, rgba(56, 189, 248, 0.14) 0%, transparent 38%),
+        radial-gradient(circle at 88% 18%, rgba(45, 212, 191, 0.12) 0%, transparent 40%),
+        radial-gradient(circle at 50% 90%, rgba(99, 102, 241, 0.08) 0%, transparent 45%),
+        linear-gradient(135deg, #f0f7ff 0%, #f5fbf9 52%, #eef4ff 100%);
+    background-attachment: fixed;
+}
+
+/* 顶部系统栏透明，避免纯白横条割裂背景 */
+header[data-testid="stHeader"] {
+    background: transparent;
+}
+
+/* 卡片、表单与折叠面板改为半透明白底 + 轻阴影，突出层次感 */
+div[data-testid="stVerticalBlockBorderWrapper"] > div,
+div[data-testid="stForm"],
+div[data-testid="stExpander"] details {
+    background-color: rgba(255, 255, 255, 0.86);
+    backdrop-filter: blur(8px);
+    border-radius: 14px;
+    box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
+}
+
+/* 输入框与下拉框保持清爽纯白底，确保可读性 */
+div[data-baseweb="input"] > div,
+div[data-baseweb="select"] > div,
+textarea {
+    background-color: rgba(255, 255, 255, 0.95) !important;
+}
+</style>
+""", unsafe_allow_html=True)
+
 if not os.path.exists(DB_PATH):
     init_database()
 
