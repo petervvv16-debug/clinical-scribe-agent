@@ -2,10 +2,12 @@ import csv
 import os
 import sqlite3
 
-ICD10_CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "icd10_full.csv")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "clinic.db")
+ICD10_CSV_PATH = os.path.join(BASE_DIR, "data", "icd10_full.csv")
 
-def init_database():
-    conn = sqlite3.connect("clinic.db")
+def init_database(db_path: str = DB_PATH):
+    conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
 
     # 1. 个人/家庭成员健康档案表

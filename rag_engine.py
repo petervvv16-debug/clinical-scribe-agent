@@ -2,9 +2,10 @@ import sqlite3
 from typing import List, Dict
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from db_init import DB_PATH
 
 class ClinicalRAGEngine:
-    def __init__(self, db_path: str = "clinic.db"):
+    def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
         self._icd10_rows = None
         self._icd10_vectorizer = None

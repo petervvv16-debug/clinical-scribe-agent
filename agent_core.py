@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import json
 from typing import TypedDict, List, Optional, Literal
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -7,6 +8,8 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_core.messages import SystemMessage, HumanMessage
 from rag_engine import rag_engine
+from feedback_log import log_feedback
+from db_init import DB_PATH
 
 load_dotenv()
 
@@ -44,6 +47,19 @@ class SafetyAlert(BaseModel):
     detail: str = Field(description="具体冲突机制与潜在后果分析")
     guideline_citation: str = Field(description="引用的临床指南依据出处")
 
+def alerts_without_local_guideline_support(alerts: List[SafetyAlert], guidelines: List[dict]) -> List[SafetyAlert]:
+    """逐条判断每个风险提醒的引用出处是否真的来自本次检索到的本地规则，而不是看整批规则列表是否为空"""
+    unmatched = []
+    for alert in alerts:
+        citation = alert.guideline_citation or ""
+        matched = any(
+            (g.get("citation") and g["citation"] in citation) or (g.get("rule_id") and g["rule_id"] in citation)
+            for g in guidelines
+        )
+        if not matched:
+            unmatched.append(alert)
+    return unmatched
+
 class SafetyCheckResult(BaseModel):
     risk_alerts: List[SafetyAlert] = Field(
         default_factory=list,
@@ -76,18 +92,20 @@ class AssistantState(TypedDict):
     advisory: Optional[AdvisoryRecommendation]
 
 # --- 3. 定义图节点 ---
-def retrieve_context_node(state: AssistantState) -> dict:
-    """节点 1：调取用户个人健康档案，并执行症状知识与用药安全指南 RAG 检索"""
-    conn = sqlite3.connect("clinic.db")
+def get_profile_text(profile_id: str) -> str:
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM profiles WHERE profile_id = ?", (state["profile_id"],))
+    cursor.execute("SELECT * FROM profiles WHERE profile_id = ?", (profile_id,))
     row = cursor.fetchone()
     conn.close()
 
     if row:
-        profile = f"姓名:{row[1]}, 年龄:{row[2]}, 性别:{row[3]}, 过敏史:{row[4]}, 既往慢性病:{row[5]}, 当前用药:{row[6]}"
-    else:
-        profile = "新建档案，暂无历史记录。"
+        return f"姓名:{row[1]}, 年龄:{row[2]}, 性别:{row[3]}, 过敏史:{row[4]}, 既往慢性病:{row[5]}, 当前用药:{row[6]}"
+    return "新建档案，暂无历史记录。"
+
+def retrieve_context_node(state: AssistantState) -> dict:
+    """节点 1：调取用户个人健康档案，并执行症状知识与用药安全指南 RAG 检索"""
+    profile = get_profile_text(state["profile_id"])
 
     related_topics = rag_engine.retrieve_icd10_candidates(state["user_narrative"], top_k=6)
     rag_query = f"{profile} {state['user_narrative']}"
@@ -157,6 +175,14 @@ def fact_verify_node(state: AssistantState) -> dict:
         trace.append("✅ [事实验证] 健康记录核查通过，无数值遗漏或幻觉")
     else:
         trace.append(f"🔄 [自愈反思] 发现问题并打回重写：{check.critique}")
+        log_feedback(
+            profile_id=state["profile_id"],
+            feedback_type="fact_check_fail",
+            source_node="extract_symptom_log",
+            input_text=state["user_narrative"],
+            model_output=log.model_dump_json(),
+            detail=check.critique
+        )
 
     return {"critique_feedback": None if check.passed else check.critique, "execution_trace": trace}
 
@@ -197,6 +223,17 @@ def safety_check_node(state: AssistantState) -> dict:
     trace = list(state.get("execution_trace", []))
     if res.risk_alerts:
         trace.append(f"🚨 [安全提醒] 发现 {len(res.risk_alerts)} 项潜在用药风险，生成沟通建议")
+        unmatched_alerts = alerts_without_local_guideline_support(res.risk_alerts, state["retrieved_guidelines"])
+        if unmatched_alerts:
+            log_feedback(
+                profile_id=state["profile_id"],
+                feedback_type="rag_miss",
+                source_node="safety_check",
+                input_text=state["user_narrative"],
+                model_output=json.dumps([a.model_dump() for a in unmatched_alerts], ensure_ascii=False),
+                detail=f"以下 {len(unmatched_alerts)} 条提醒的引用出处未匹配到任何本次检索到的本地规则，可能需要补充对应规则：" +
+                       "；".join(a.risk_title for a in unmatched_alerts)
+            )
     else:
         trace.append("🛡️ [安全提醒] 未发现已知冲突")
 
@@ -287,3 +324,147 @@ def build_health_assistant_graph():
     return workflow.compile(checkpointer=MemorySaver())
 
 health_assistant_app = build_health_assistant_graph()
+
+# --- 6. 体检报告解读（独立于症状记录流程，复用同一套事实核查 + 用药安全 RAG） ---
+class AbnormalIndicator(BaseModel):
+    item_name: str = Field(description="体检指标名称，如'谷丙转氨酶(ALT)'")
+    reported_value: str = Field(description="报告原文中的数值与单位")
+    reference_range: str = Field(description="报告中给出的参考范围，若未提及写'未提供'")
+    deviation: str = Field(description="客观描述，如'偏高'/'偏低'/'临界'，严禁使用确定性诊断用语")
+
+class ReportIndicators(BaseModel):
+    abnormal_indicators: List[AbnormalIndicator] = Field(
+        default_factory=list,
+        description="仅摘录报告原文中明确标注异常/超出参考范围的指标，严禁捏造报告未提及的指标"
+    )
+    lifestyle_suggestions: List[str] = Field(
+        default_factory=list,
+        description="通用、非处方级别的生活方式建议（饮食/运动/作息/复查频率等）"
+    )
+
+class ReportSafetyCheckResult(BaseModel):
+    risk_alerts: List[SafetyAlert] = Field(
+        default_factory=list,
+        description="结合用户过敏史/既往慢病/当前用药，体检异常指标与现有用药之间的潜在冲突提醒，无则为空"
+    )
+    talking_points_for_doctor: List[str] = Field(
+        default_factory=list,
+        description="建议用户主动和医生沟通确认的问题要点"
+    )
+
+def _format_guidelines(guidelines: List[dict]) -> str:
+    text = "\n".join(
+        f"- [{g['rule_id']}] {g['category']}: {g['content']} (依据: {g['citation']}{'' if g.get('verified') else '，⚠️未经执业医生审核'})"
+        for g in guidelines
+    )
+    return text or "暂无命中特定本地规则，请依据通用医学常识审查。"
+
+def _format_indicators(indicators: ReportIndicators) -> str:
+    text = "\n".join(
+        f"- {i.item_name}: {i.reported_value}（参考范围: {i.reference_range}，{i.deviation}）"
+        for i in indicators.abnormal_indicators
+    )
+    return text or "本次报告未发现明显异常指标"
+
+def extract_report_indicators(report_text: str, critique_feedback: Optional[str] = None) -> ReportIndicators:
+    feedback_section = f"\n⚠️【上轮质检打回修改意见，请务必修正】：{critique_feedback}\n" if critique_feedback else ""
+    prompt = f"""你是一名帮助用户解读个人体检报告的助手。请仅摘录报告原文中明确标注为异常/超出参考范围的指标，并给出通用生活方式建议。
+严格要求：
+1. abnormal_indicators 只能摘录报告原文中明确写出的指标名称、数值、单位、参考范围，严禁捏造报告中没有的指标或数值。
+2. deviation 字段只做客观描述（偏高/偏低/临界等），不得使用确定性诊断用语（如"你患有XX病"）。
+3. lifestyle_suggestions 仅限于饮食、运动、作息、复查频率等通用建议，严禁给出具体药品名称+剂量+频次。
+{feedback_section}
+【体检报告原文（可能包含 OCR/解析噪音，请忽略明显乱码片段）】:
+{report_text}
+"""
+    structured_llm = llm.with_structured_output(ReportIndicators, method="function_calling")
+    return structured_llm.invoke([HumanMessage(content=prompt)])
+
+def verify_report_indicators(report_text: str, indicators: ReportIndicators) -> FactCheckResult:
+    prompt = f"""请严格核对以下从体检报告中提取的异常指标是否完全忠实于原文：
+1. 每一条指标的名称、数值、参考范围是否确实出现在原文中，不得有捏造。
+2. 是否遗漏了原文中明显标注为异常/偏高/偏低/箭头标注的指标。
+
+【体检报告原文】:
+{report_text}
+
+【提取的异常指标】:
+{_format_indicators(indicators)}
+"""
+    verify_llm = llm.with_structured_output(FactCheckResult, method="function_calling")
+    return verify_llm.invoke([HumanMessage(content=prompt)])
+
+def check_report_medication_safety(
+    profile_text: str, indicators: ReportIndicators, guidelines: List[dict]
+) -> ReportSafetyCheckResult:
+    prompt = f"""你是一名用药安全提醒助手，帮助用户发现体检异常指标与当前用药之间的潜在冲突，供其与医生/药师沟通参考，你本身不做诊疗决定。
+
+【用户健康档案】:
+{profile_text}
+
+【本次体检异常指标】:
+{_format_indicators(indicators)}
+
+【检索到的用药安全规则参考】:
+{_format_guidelines(guidelines)}
+
+要求：若发现潜在冲突（如肝肾功能异常需调整相关药物、电解质异常与某类药物相互作用等），必须在 guideline_citation 中标注依据出处，且语气为"提醒用户注意/建议咨询医生"，不得使用"拦截处方""医嘱"等暗示你在行使医疗职权的措辞。若无明显冲突，risk_alerts 留空。
+"""
+    safety_llm = llm.with_structured_output(ReportSafetyCheckResult, method="function_calling")
+    return safety_llm.invoke([
+        SystemMessage(content="你是用药安全提醒助手，发现潜在冲突时必须清晰提醒用户并附带依据，但始终强调这不是诊疗意见。"),
+        HumanMessage(content=prompt)
+    ])
+
+def analyze_health_report(report_text: str, profile_id: str) -> dict:
+    """体检报告解读主流程：摘录异常指标（带事实核查自愈重试）→ 结合档案与 RAG 做用药安全交叉核查"""
+    profile_text = get_profile_text(profile_id)
+    guidelines = rag_engine.retrieve_clinical_guidelines(f"{profile_text} {report_text}", top_k=5)
+
+    trace = []
+    critique_feedback = None
+    indicators = extract_report_indicators(report_text)
+    for attempt in range(1, 3):
+        if attempt > 1:
+            indicators = extract_report_indicators(report_text, critique_feedback)
+        trace.append(f"📝 [报告解读] 第 {attempt} 次生成异常指标摘录")
+
+        check = verify_report_indicators(report_text, indicators)
+        if check.passed:
+            trace.append("✅ [事实验证] 异常指标核查通过，无捏造或遗漏")
+            break
+        trace.append(f"🔄 [自愈反思] 发现问题并打回重写：{check.critique}")
+        log_feedback(
+            profile_id=profile_id,
+            feedback_type="report_fact_check_fail",
+            source_node="extract_report_indicators",
+            input_text=report_text,
+            model_output=indicators.model_dump_json(),
+            detail=check.critique
+        )
+        critique_feedback = check.critique
+
+    safety_result = check_report_medication_safety(profile_text, indicators, guidelines)
+    if safety_result.risk_alerts:
+        trace.append(f"🚨 [安全提醒] 发现 {len(safety_result.risk_alerts)} 项体检指标与用药的潜在冲突")
+        unmatched_alerts = alerts_without_local_guideline_support(safety_result.risk_alerts, guidelines)
+        if unmatched_alerts:
+            log_feedback(
+                profile_id=profile_id,
+                feedback_type="rag_miss",
+                source_node="check_report_medication_safety",
+                input_text=report_text,
+                model_output=json.dumps([a.model_dump() for a in unmatched_alerts], ensure_ascii=False),
+                detail=f"以下 {len(unmatched_alerts)} 条提醒的引用出处未匹配到任何本次检索到的本地规则，可能需要补充对应规则：" +
+                       "；".join(a.risk_title for a in unmatched_alerts)
+            )
+    else:
+        trace.append("🛡️ [安全提醒] 未发现已知冲突")
+
+    return {
+        "indicators": indicators,
+        "safety_result": safety_result,
+        "retrieved_guidelines": guidelines,
+        "execution_trace": trace
+    }
+
